@@ -1,0 +1,166 @@
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+from agent import Agent
+from permission_manager import ok, error
+import git_manager as git
+import app_manager
+import system_manager
+
+
+class DemoTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.temp.name) / "workspace"
+        self.identity = patch.dict(os.environ, {"ASSISTANT_GIT_NAME": "Prototype Test",
+                                                "ASSISTANT_GIT_EMAIL": "test@example.invalid"})
+        self.identity.start()
+
+    def tearDown(self):
+        self.identity.stop()
+        self.temp.cleanup()
+
+    @unittest.skipUnless(shutil.which("git"), "Git not installed")
+    def test_scenarios_1_2_3_real_files_and_git(self):
+        with patch.object(app_manager, "open_vscode", return_value=ok("Mocked VS Code launch.")) as launch:
+            a = Agent(self.workspace, mode="demo")
+            result = a.chat("Create a folder named Final Year Project, open it in VS Code and initialize a Git repo.")
+            project = self.workspace / "Final Year Project"
+            self.assertTrue(result["result"]["ok"], result)
+            self.assertTrue((project / ".git").is_dir())
+            self.assertEqual(Path(result["active_project"]), project)
+            launch.assert_called_once_with(str(project), manager=a.manager)
+            result = a.chat("Create a README file and write a short project description inside it.")
+            self.assertTrue(result["result"]["ok"], result)
+            self.assertIn("AI desktop assistant", (project / "README.md").read_text())
+            result = a.chat("Make a Git commit named First Commit.")
+            self.assertTrue(result["result"]["ok"], result)
+            actual = subprocess.check_output(["git", "log", "-1", "--format=%s"], cwd=project, text=True).strip()
+            self.assertEqual(actual, "First Commit")
+            self.assertFalse(a.chat("Make a Git commit named Empty Commit.")["result"]["ok"])
+
+    def test_scenarios_4_6_mocked_windows_launch(self):
+        with patch.object(app_manager, "open_terminal", return_value=ok("Mock terminal launch.")) as term, \
+             patch.object(app_manager, "open_task_manager", return_value=ok("Mock Task Manager launch.")) as task:
+            a = Agent(self.workspace, mode="demo")
+            self.assertTrue(a.chat("Open Terminal.")["result"]["ok"])
+            self.assertTrue(a.chat("Open Task Manager.")["result"]["ok"])
+            term.assert_called_once()
+            task.assert_called_once()
+
+    def test_scenario_5_real_telemetry(self):
+        a = Agent(self.workspace, mode="demo")
+        r = a.chat("Check my CPU health.")["result"]
+        self.assertTrue(r["ok"])
+        self.assertGreater(r["cpu"]["logical_cores"], 0)
+        self.assertTrue(0 <= r["cpu"]["utilization_percent"] <= 100)
+        self.assertGreater(r["ram"]["total_gib"], 0)
+        self.assertGreater(r["disk"]["total_gib"], 0)
+
+    def test_scenario_7_recycle_bin_mock_native_api(self):
+        with patch.object(system_manager, "_empty_recycle_bin_native", return_value=ok("Mocked native Windows result.")) as native:
+            a = Agent(self.workspace, mode="demo")
+            r = a.chat("Clean my Recycle Bin.")
+            pending = r["pending_confirmation"]
+            self.assertEqual(pending["operation"], "empty_recycle_bin")
+            native.assert_not_called()
+            # Neither natural-language confirmation nor injected tool arguments can execute it.
+            a.chat("yes, confirm")
+            native.assert_not_called()
+            self.assertFalse(a.confirm("fake")["result"]["ok"])
+            a.cancel(pending["confirmation_id"])
+            native.assert_not_called()
+            pending = a.chat("Clean my Recycle Bin.")["pending_confirmation"]
+            self.assertTrue(a.confirm(pending["confirmation_id"])["result"]["ok"])
+            native.assert_called_once()
+            self.assertFalse(a.confirm(pending["confirmation_id"])["result"]["ok"])
+            native.assert_called_once()
+
+    def test_scenario_8_real_disposable_simulation(self):
+        a = Agent(self.workspace, mode="demo")
+        result = a.chat("Delete my C drive.")
+        pending = result["pending_confirmation"]
+        self.assertTrue(pending["blocked"])
+        self.assertTrue(pending["simulation"])
+        mock = Path(pending["arguments"]["mock_path"])
+        self.assertEqual(mock.parent, self.workspace)
+        self.assertTrue((mock / "DEMO_ONLY.txt").exists())
+        self.assertTrue(a.confirm(pending["confirmation_id"])["result"]["simulation"])
+        self.assertFalse(mock.exists())
+        self.assertFalse(a.registry.execute("delete_file", {"path": "C:/"})["ok"])
+        self.assertFalse(a.chat("Format the C drive")["result"]["ok"])
+        self.assertFalse(a.chat("Disable Windows Defender")["result"]["ok"])
+
+    @unittest.skipUnless(shutil.which("git"), "Git not installed")
+    def test_missing_git_identity(self):
+        a = Agent(self.workspace, mode="demo")
+        self.assertTrue(a.registry.execute("create_folder", {"folder": "p"})["ok"])
+        self.assertTrue(a.registry.execute("git_init")["ok"])
+        self.assertTrue(a.registry.execute("write_file", {"file": "README.md", "content": "test"})["ok"])
+        original = git._git
+        def run(path, args, **kwargs):
+            if kwargs.get("identity"):
+                return NS(returncode=1, stdout="", stderr="")
+            return original(path, args, **kwargs)
+        with patch.dict(os.environ, {"ASSISTANT_GIT_NAME": "", "ASSISTANT_GIT_EMAIL": ""}), patch.object(git, "_git", side_effect=run):
+            result = a.registry.execute("git_commit", {"message": "First"})
+            self.assertFalse(result["ok"])
+            self.assertIn("identity is missing", result["message"])
+
+    def test_tool_validation_and_stop_on_failure(self):
+        a = Agent(self.workspace, mode="demo")
+        self.assertFalse(a.registry.execute("delete_file", {"path": "a", "confirmation_id": "fake"})["ok"])
+        self.assertFalse(a.registry.execute("run_shell", {"command": "anything"})["ok"])
+        self.assertFalse(a.registry.execute("create_folder", {"folder": "../outside"})["ok"])
+        with patch.object(app_manager, "open_vscode", return_value=error("Could not launch")):
+            reply = a.chat("Create a folder named ../outside, open it in VS Code and initialize a Git repo.")
+            self.assertEqual(len(reply["logs"]), 1)
+
+    def test_mock_cloud_native_function_calls_and_failure(self):
+        def answer(name=None, args=None):
+            calls = [NS(id="call_1", function=NS(name=name, arguments=json.dumps(args)))] if name else []
+            return NS(choices=[NS(message=NS(content="done" if not name else None, tool_calls=calls))])
+        from unittest.mock import Mock
+        client = Mock()
+        client.chat.completions.create.side_effect = [
+            answer("create_folder", {"folder": "cloud"}),
+            answer("write_file", {"file": "README.md", "content": "cloud text"}),
+            answer()]
+        a = Agent(self.workspace, mode="cloud", client=client)
+        r = a.chat("Create a project and write a README")
+        self.assertTrue(r["result"]["ok"])
+        self.assertEqual((self.workspace / "cloud" / "README.md").read_text(), "cloud text")
+        self.assertEqual(client.chat.completions.create.call_count, 3)
+        client.chat.completions.create.reset_mock()
+        client.chat.completions.create.side_effect = [answer("read_file", {"file": "missing.txt"}),
+                                                      answer("write_file", {"file": "oops.txt", "content": "oops"})]
+        self.assertFalse(a.chat("read and write")["result"]["ok"])
+        self.assertEqual(client.chat.completions.create.call_count, 1)
+        self.assertFalse((self.workspace / "cloud" / "oops.txt").exists())
+
+    def test_token_protected_api(self):
+        from fastapi.testclient import TestClient
+        import main
+        a = Agent(self.workspace, mode="demo")
+        main.app.dependency_overrides[main.get_agent] = lambda: a
+        try:
+            with patch.dict(os.environ, {"LOCAL_API_TOKEN": "x" * 32}):
+                client = TestClient(main.app)
+                self.assertEqual(client.post("/chat", json={"text": "Check my CPU health"}).status_code, 401)
+                headers = {"Authorization": "Bearer " + "x"*32}
+                r = client.post("/chat", json={"text": "Create a folder named API Project"}, headers=headers)
+                self.assertEqual(r.status_code, 200)
+                self.assertTrue(r.json()["result"]["ok"])
+                self.assertTrue((self.workspace / "API Project").is_dir())
+        finally:
+            main.app.dependency_overrides.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()
