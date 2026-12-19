@@ -13,23 +13,23 @@ cd local-companion
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Copy-Item .env.example .env
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 .\.venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
 notepad .env
 ```
 
 If Python 3.11 is installed instead, replace `py -3.12` with `py -3.11`. Replace the placeholder LOCAL_API_TOKEN in .env with the random string printed above. Keep this file private; do not upload it. Set ASSISTANT_GIT_NAME and ASSISTANT_GIT_EMAIL to your own name and email (or use an already configured Git identity). These values are passed only to individual Git commit commands. No global settings are modified by the assistant.
 
-**For tonight's most reliable demonstration:** set ASSISTANT_MODE=demo. This mode uses a deterministic natural-language command parser for the eight documented scenarios and a few additional commands; it does not pretend to be a general cloud AI. To enable actual LLM reasoning and structured function calls, use:
+For natural-language commands with Gemini, retain your existing `.env` provider settings or configure a Gemini model available to your API key:
 
 ```dotenv
 ASSISTANT_MODE=cloud
 LLM_API_KEY=your-real-api-key
-LLM_MODEL=gpt-4o-mini
-LLM_BASE_URL=
+LLM_MODEL=gemini-3-flash-preview
+LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
 ```
 
-Use a model and endpoint that implement OpenAI-compatible Chat Completions function calling. Leave LLM_BASE_URL empty for OpenAI, or set it to your provider's API base URL. Mode auto uses cloud when a key is configured and demo mode otherwise. A live provider/API key was not available for the automated tests; the cloud protocol was verified with mocked responses. Cloud calls may incur cost and send conversation text and tool outputs to the provider. No key is needed for demo mode.
+Use a model and endpoint that implement OpenAI-compatible Chat Completions function calling. Leave LLM_BASE_URL empty for OpenAI, or specify your configured compatible provider. Mode auto and cloud return an error if the required credentials are missing. Explicit `ASSISTANT_MODE=demo` enables the limited offline parser. The assistant preserves complete model messages using the SDK's JSON serialization, including Gemini thought signatures and tool-call IDs. A mock HTTP transport test verifies the serialized requests across iterations. Live provider validation still requires your key. Cloud requests may send conversation text and tool results to the configured provider.
 
 Start the backend in Terminal 1 (keep it running):
 
@@ -59,7 +59,7 @@ Type commands or type /mic to record. The CLI uses the same agent and permission
 .\.venv\Scripts\python.exe -m pip install PyAudio
 ```
 
-Browser recordings use Streamlit's audio control and SpeechRecognition without PyAudio. Transcription uses Google's online recognition service; Internet and microphone permissions are required. pyttsx3 speaks locally. Enable speech output in the UI if wanted. If either audio component fails, use text. Listening and speaking are sequential, never simultaneous in the CLI/processing layer. Always stop recording before sending a command from the UI.
+Select Voice in the sidebar, click the microphone, then the stop control. The recording transcribes automatically and appears in the editable review box. Enable Auto-send Voice Commands for immediate submission once per recording. Transcription uses Google's online recognition service and requires Internet and browser microphone permissions. Switch to Text to use the keyboard or enable local pyttsx3 speech output. Speech playback is disabled in Voice mode. Any destructive action still needs separate confirmation.
 
 ## 2. Demo sequence
 
@@ -84,7 +84,7 @@ For an actual authorized Recycle Bin demonstration, first check that it contains
 Streamlit UI / local CLI
     -> FastAPI (localhost, bearer token; Linux tests use TestClient)
     -> Agent (cloud function calls, or demo command parser)
-    -> ToolRegistry (strict per-tool arguments and bounded 8-step loop)
+    -> ToolRegistry (strict per-tool arguments and bounded 16-step/call loop)
     -> PermissionManager (workspace restriction and confirmation store)
     -> file_manager / git_manager / app_manager / system_manager
     -> Python filesystem, Git, Windows processes, psutil and Win32 Shell API
@@ -105,7 +105,7 @@ Streamlit UI / local CLI
 
 SAFE: approved workspace creation/reads, app launch, Git and telemetry. All paths resolve within local-companion/workspace, independent of current terminal directory. Reject path traversal, drive-relative/device/UNC paths, symlinks, junctions/reparse points, hardlinks and reserved Windows names. Opening files uses Notepad rather than default executable associations. Git metadata and .env paths cannot be modified through generic file tools.
 
-CONFIRMATION_REQUIRED: overwrite/append to an existing file, deletion of one file or empty directory, Recycle Bin, and mock-drive deletion. Confirmations are backend-enforced, time-limited, single-use, and tied to exact parameters and file identity/metadata where appropriate. Chat and voice commands cannot grant approvals. No dependent tool runs after a failure; after a confirmation, reissue any remaining instruction explicitly. Confirm/Cancel resolve the pending action only.
+CONFIRMATION_REQUIRED: overwrite/append to an existing file, deletion of one file or empty directory, Recycle Bin, and mock-drive deletion. Confirmations are backend-enforced, time-limited, single-use, and tied to exact parameters and file identity/metadata where appropriate. Chat and voice commands cannot grant approvals. A cloud task pauses at a confirmation and resumes its remaining calls only after successful approval. Cancellation or failure skips the outstanding calls. Writing initial content into a verified empty file created during that same task does not require an overwrite confirmation.
 
 BLOCKED: deleting or formatting system drives, modifying protected Windows paths, disabling security, recursive deletion, arbitrary commands. No blocked operation has an execution tool. The simulation creates its own randomized, protected dummy folder; only a known dummy file can be deleted.
 
@@ -117,7 +117,14 @@ This is a local prototype using path validation, not an OS-level sandbox. Do not
 .\.venv\Scripts\python.exe -m unittest discover -v
 ```
 
-Tests create temporary workspaces and do not touch your actual Recycle Bin or drives. They cover real folder and README creation, real Git initialization and commit, real host CPU/RAM/disk telemetry, blocked paths/symlinks/hardlinks, token authentication, unknown/invalid tools, missing Git identity, empty commits, sequential mocked cloud calls, failure stopping, approval expiry, cancellation and replay protection, and disposable mock-drive deletion. Windows application launching and the destructive Recycle Bin API call are mocked; neither was executed on the Linux development host. Run the eight demo scenarios on your own Windows computer before presenting; audio, installed apps, live cloud calls, and junction-specific/Windows API behavior require that local verification.
+Tests create temporary workspaces and do not touch your actual Recycle Bin or drives. They cover real file creation and initial content, Git initialization and commit, system telemetry, blocked paths, API authentication, unknown and invalid tools, Gemini metadata replay using the actual OpenAI SDK HTTP serialization, grouped calls, failure stopping, confirmation and resume, and voice deduplication. Windows app launches and the native Recycle Bin API are mocked. See TEST_RESULTS.md for the current results and manual Windows checklist.
+
+### Gemini and Windows troubleshooting
+
+- If Gemini reports `thought_signature` missing, use the current agent and an up-to-date supported OpenAI-compatible SDK. Do not alter or recreate assistant tool messages. See Google's [thought-signature documentation](https://ai.google.dev/gemini-api/docs/thought-signatures) and [function calling documentation](https://ai.google.dev/gemini-api/docs/function-calling).
+- When a provider returns an error or reaches its execution limit, the task displays actual completed or failed operations. Inspect task logs before retrying a partial instruction.
+- Relative file paths use the active project. To create a separate top-level project, tell the agent you want a new project in the workspace. Use explicit names when a follow-up pronoun is ambiguous.
+- If `.venv` reports `No module named encodings`, its base Python installation is missing its standard library. Repair Python or recreate the environment with a complete Python installation. On this development machine, the Python 3.12 standard library is available separately at `C:\Users\PROLAY\AppData\Local\Programs\Python\Python312`; the existing environment can also be run with `PYTHONHOME` set to that directory and `PYTHONPATH` set to the existing `.venv\Lib\site-packages`.
 
 Troubleshooting:
 - VS Code missing: install VS Code in a standard location or add Code.exe to PATH and retry Open VS Code.

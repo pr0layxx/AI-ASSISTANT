@@ -197,6 +197,31 @@ class DemoTests(unittest.TestCase):
         self.assertEqual(target.read_text(), "print('Hello')\n")
         self.assertEqual(Path(a.state["last_file"]), target)
 
+        # Follow-up must pause for existing content and resume with the same provider message and IDs.
+        responses.extend([
+            {"role": "assistant", "content": None, "tool_calls": [
+                call("append", "append_file", {"file": "@last_file", "content": "# End\n"}, "signature-c-fixture"),
+                call("read", "read_file", {"file": "@last_file"})]},
+            {"role": "assistant", "content": "Done"},
+        ])
+        pending = a.chat("Append a comment to the same file and read it")["pending_confirmation"]
+        self.assertIsNotNone(pending)
+        self.assertIn(responses[0], requests[3]["messages"])
+        self.assertIn(responses[1], requests[3]["messages"])
+        self.assertEqual(target.read_text(), "print('Hello')\n")
+        self.assertFalse(a.confirm("invalid")["result"]["ok"])
+        self.assertTrue(a.confirm(pending["confirmation_id"])["result"]["ok"])
+        self.assertEqual(target.read_text(), "print('Hello')\n# End\n")
+        self.assertEqual(requests[4]["messages"][-3], responses[3])
+        self.assertEqual([m["tool_call_id"] for m in requests[4]["messages"][-2:]], ["append", "read"])
+        responses.append({"role": "assistant", "content": None, "tool_calls": [
+            call("bad", "create_folder", {"folder": "../escape"}, "signature-d-fixture"),
+            call("skipped", "create_file", {"file": "should-not-exist.txt"})]})
+        failed = a.chat("Create the folder and a file")
+        self.assertFalse(failed["result"]["ok"])
+        self.assertEqual([row["status"] for row in failed["logs"]], ["Failed", "Skipped"])
+        self.assertFalse((target.parent.parent / "should-not-exist.txt").exists())
+
     def test_voice_deduplication(self):
         from unittest.mock import Mock
         from voice import transcribe_once, claim_voice_command

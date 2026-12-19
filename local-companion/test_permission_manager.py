@@ -70,6 +70,12 @@ class PermissionTests(unittest.TestCase):
 
     def test_overwrite_append_and_expiration(self):
         p = self.manager
+        self.assertTrue(files.create_files("nested dir/empty.py", manager=p)["ok"])
+        self.assertEqual((p.workspace / "nested dir/empty.py").read_bytes(), b"")
+        self.assertTrue(files.create_files("nested dir/hello world.py", "print('Hello')\n", manager=p)["ok"])
+        self.assertEqual(files.read_files("nested dir/hello world.py", manager=p)["content"], "print('Hello')\n")
+        self.assertFalse(files.create_files("nested dir/hello world.py", "overwrite", manager=p)["ok"])
+        self.assertEqual(files.write_files("nested dir/empty.py", "existing empty", manager=p)["status"], "confirmation_required")
         files.write_files("note.txt", "original", manager=p)
         pending = files.write_files("note.txt", "new", manager=p)
         cid = pending["confirmation_id"]

@@ -70,7 +70,13 @@ def send(text):
                 raw.raise_for_status()
                 response = raw.json()
             display.markdown("\n\n".join(format_log(item) for item in response.get("logs", [])) or "No tool executed.")
-            progress.update(label="Command processed", state="complete")
+            result = response.get("result") or {}
+            if response.get("pending_confirmation"):
+                progress.update(label="Waiting for confirmation", state="complete")
+            elif result and not result.get("ok"):
+                progress.update(label="Task stopped", state="error")
+            else:
+                progress.update(label="Command processed", state="complete")
         except requests.RequestException as exc:
             progress.update(label="Local API request failed", state="error")
             st.error(f"Local API unavailable: {exc}")
