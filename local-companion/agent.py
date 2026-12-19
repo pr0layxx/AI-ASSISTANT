@@ -9,13 +9,16 @@ from permission_manager import PermissionManager, error, ok
 from tool_registry import ToolRegistry
 
 load_dotenv(Path(__file__).with_name(".env"))
-MAX_STEPS = 8
+MAX_STEPS = 16
 PROMPT = """You are a Windows desktop assistant. Use only registered functions.
-Do not claim an operation happened without a successful tool result. For creating a project,
-create the folder, initialize Git, then open VS Code; use the returned absolute path or active project.
-For README requests, write_file directly creates a file with contents; use README.md.
+Do not claim an operation happened without a successful tool result. Identify all requested operations and
+execute them in dependency order, using the returned absolute path or active project. Only perform requested actions.
+For a new project use an absolute path under the workspace; for nested folders use relative paths.
+For new files prefer create_file with initial content; write_file can create or update a file.
 For commits, use git_commit (it checks status and stages). Use get_system_health for CPU health.
-Use active project for relative file paths and follow-up references. Call one tool at a time.
+Use active project for relative file paths. Resolve references using @last_file, @last_created_file,
+@last_folder, @project or @repository only when unambiguous. Ask for clarification otherwise.
+For dependent operations prefer separate model calls, or ordered calls using these references after success.
 Stop on ANY failed result or required confirmation; never retry dependent steps or approve yourself.
 The caller will enforce this. Never perform formatting, system file deletion or security changes.
 For deleting an OS drive, only simulate_drive_deletion; it blocks the real operation.
@@ -94,6 +97,7 @@ class Agent:
             if pending:
                 return self._return("A confirmation is pending. Use the Confirm or Cancel control; chat and voice cannot approve it.", start, pending)
             self._remember("user", text)
+            self.registry.new_empty.clear()
             try:
                 if self._critical(text):
                     if re.search(r"\b(delete|erase|wipe|remove|destroy)\b.*(?:\bc\s*:|\bc[ -]?drive\b)", text, re.I):
@@ -109,8 +113,10 @@ class Agent:
                 else:
                     reply, result = self._cloud(text)
             except Exception as exc:
-                reply = f"Task stopped: {type(exc).__name__}: {exc}. Check configuration or use demo mode."
+                reply = self._provider_error(exc)
                 result = error(reply)
+            finally:
+                self.registry.new_empty.clear()
             return self._return(reply, start, result)
 
     def _offline(self, text):
@@ -120,7 +126,7 @@ class Agent:
             if not match:
                 return "Tell me the new folder name.", error("Folder name required.")
             folder = match.group(1).strip().strip(chr(34) + chr(39)).rstrip(".")
-            calls = [("create_folder", {"folder": folder})]
+            calls = [("create_folder", {"folder": str(self.manager.validate_path(folder))})]
             if re.search(r"\bgit\b", low):
                 calls.append(("git_init", {}))
             if re.search(r"\b(?:vs\s*code|visual studio code)\b", low):
@@ -171,37 +177,65 @@ class Agent:
             self.client = OpenAI(**config)
         # Each turn keeps its own well-formed tool protocol; persisted history only
         # contains ordinary user/assistant messages and a snapshot of actual state.
-        context = {"active_project": self.state["active_project"],
-                   "current_git_repository": self.state["current_git_repository"]}
+        context = {key: self.state.get(key) for key in ("active_project", "current_git_repository", "last_file", "last_folder", "last_created_file")}
+        context["workspace"] = str(self.manager.workspace)
+        context["recent_results"] = [{"tool": row["tool"], "ok": row["result"]["ok"],
+                                      "path": row["result"].get("path"), "message": row["result"]["message"]}
+                                     for row in self.state["previous_task_results"][-12:]]
         messages = [{"role": "system", "content": PROMPT + "\nSession state: " + json.dumps(context)}]
         messages.extend(self.state["recent_messages"])
         last = None
         outcomes = []
+        count = 0
         for _ in range(MAX_STEPS):
-            response = self.client.chat.completions.create(model=self.model, messages=messages,
-                tools=self.registry.schemas(), tool_choice="auto", parallel_tool_calls=False)
-            msg = response.choices[0].message
-            if not msg.tool_calls:
+            try:
+                response = self.client.chat.completions.create(model=self.model, messages=messages,
+                    tools=self.registry.schemas(), tool_choice="auto")
+                msg = response.choices[0].message
+                # The SDK's Pydantic serialization includes unknown provider fields recursively.
+                # Preserve the complete assistant message, including Gemini thought signatures.
+                original = msg.model_dump(mode="json", exclude_unset=True)
+            except Exception as exc:
+                detail = self._provider_error(exc)
+                return "\n".join(outcomes + [detail]), error(detail)
+            if not original.get("tool_calls"):
                 if outcomes:
                     # Use actual outcomes for final execution claims rather than trusting prose.
                     return "\n".join(outcomes), last
-                return "No tool executed. " + (msg.content or "No action selected."), None
-            if len(msg.tool_calls) != 1:
-                return "Task stopped: model returned multiple simultaneous tool calls.", error("Only sequential calls are allowed.")
-            call = msg.tool_calls[0]
-            try:
-                arguments = json.loads(call.function.arguments)
-            except (TypeError, ValueError):
-                return "Task stopped: invalid model tool arguments.", error("Invalid JSON tool arguments.")
-            last = self.registry.execute(call.function.name, arguments)
-            outcomes.append(self._describe(last))
-            if not last["ok"]:
-                return "\n".join(outcomes), last
-            messages.append({"role": "assistant", "content": msg.content,
-                             "tool_calls": [{"id": call.id, "type": "function",
-                                             "function": {"name": call.function.name, "arguments": call.function.arguments}}]})
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(last)})
+                return "No tool executed. " + (original.get("content") or "No action selected."), None
+            messages.append(original)
+            stopped = None
+            for call in original["tool_calls"]:
+                count += 1
+                function = call.get("function", {})
+                name, cid = function.get("name", "unknown"), call["id"]
+                if stopped or count > MAX_STEPS:
+                    result = error("Skipped because the prerequisite failed or the execution limit was reached.", status="skipped")
+                    self.registry._record(name, {}, result, cid)
+                else:
+                    try:
+                        arguments = json.loads(function.get("arguments", ""))
+                    except (TypeError, ValueError):
+                        arguments = []
+                    result = self.registry.execute(name, arguments, call_id=cid)
+                outcomes.append(self._describe(result))
+                public = {k: v for k, v in result.items() if k != "confirmation_id"}
+                messages.append({"role": "tool", "tool_call_id": cid, "content": json.dumps(public)})
+                last = result
+                if not result["ok"] and stopped is None:
+                    stopped = result
+            if stopped:
+                return "\n".join(outcomes + ["Remaining actions were stopped. Check the execution results."]), stopped
         return "\n".join(outcomes + ["Step limit reached; task may be incomplete."]), error("Step limit reached.")
+
+    @staticmethod
+    def _provider_error(exc):
+        message = str(exc)
+        for key in ("LLM_API_KEY", "LOCAL_API_TOKEN"):
+            secret = os.getenv(key)
+            if secret:
+                message = message.replace(secret, "[redacted]")
+        return f"Task stopped ({type(exc).__name__}): {message[:600]}. Check the configured provider or connection."
 
     def confirm(self, confirmation_id):
         with self.lock:

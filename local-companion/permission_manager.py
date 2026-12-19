@@ -53,7 +53,7 @@ class PermissionManager:
             return "CONFIRMATION_REQUIRED"
         raise PermissionError(f"BLOCKED: {operation}. No permission can override this.")
 
-    def validate_path(self, user_path, *, allow_root=True, internal=False):
+    def validate_path(self, user_path, *, allow_root=True, internal=False, base=None):
         if not isinstance(user_path, (str, Path)) or not str(user_path).strip():
             raise ValueError("Path cannot be empty.")
         raw = str(user_path)
@@ -66,9 +66,11 @@ class PermissionManager:
         path = Path(raw.replace("\\", os.sep))
         if win.drive and not path.is_absolute():
             raise PermissionError("Drive-relative or foreign drive paths are blocked.")
+        if win.root and not win.drive and os.name == "nt":
+            raise PermissionError("Drive-root-relative paths are blocked.")
         if ".." in path.parts or ".." in win.parts:
             raise PermissionError("Path traversal is blocked.")
-        candidate = path if path.is_absolute() else self.workspace / path
+        candidate = path if path.is_absolute() else (Path(base) if base else self.workspace) / path
         try:
             relative = candidate.relative_to(self.workspace)
         except ValueError:
@@ -76,7 +78,7 @@ class PermissionManager:
         if not relative.parts and not allow_root:
             raise PermissionError("The workspace root is protected.")
         current = self.workspace
-        if is_link(current) or not current.is_dir():
+        if any(is_link(part) for part in (current, *current.parents)) or not current.is_dir():
             raise PermissionError("Workspace root changed or is unavailable.")
         for part in relative.parts:
             if (":" in part or part.endswith((" ", ".")) or

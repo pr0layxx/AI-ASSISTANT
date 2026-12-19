@@ -1,5 +1,4 @@
 """Allow-listed tools, strict argument validation, and trusted confirmation dispatch."""
-import json
 from pathlib import Path
 from permission_manager import PermissionManager, error, ok
 import file_manager as files
@@ -16,20 +15,25 @@ class ToolRegistry:
         self.state.setdefault("current_git_repository", None)
         self.state.setdefault("pending_confirmation", None)
         self.state.setdefault("previous_task_results", [])
+        self.state.setdefault("last_file", None)
+        self.state.setdefault("last_folder", None)
+        self.state.setdefault("last_created_file", None)
+        self.state.setdefault("running_tool", None)
+        self.new_empty = {}
         self.tools = {}
         self.counter = 0
         p = self.manager
-        self._register("create_folder", "Create a workspace folder and make it the active project.", {"folder": "string"},
-                       lambda folder: files.create_folders(folder, manager=p))
-        self._register("create_file", "Create a blank file inside the active project or workspace.", {"file": "string"},
-                       lambda file: files.create_files(self._path(file), manager=p))
+        self._register("create_folder", "Create a folder and parents. A new top-level folder becomes the active project; a nested folder keeps the project active. Use an absolute workspace path for a new independent project.", {"folder": "string"},
+                       lambda folder: files.create_folders(self._path(folder), manager=p))
+        self._register("create_file", "Create a new file and parent directories, optionally with initial UTF-8 content. Never overwrites an existing file.", {"file": "string", "content": "string"},
+                       lambda file, content="": files.create_files(self._path(file), content, manager=p), optional={"content": ""})
         self._register("read_file", "Read a UTF-8 text file.", {"file": "string"},
                        lambda file: files.read_files(self._path(file), manager=p))
         self._register("write_file", "Write text to a file; create it if missing. Existing content requires user confirmation.",
                        {"file": "string", "content": "string"},
-                       lambda file, content: files.write_files(self._path(file), content, manager=p))
+                       lambda file, content: self._write(file, content))
         self._register("append_file", "Append text; existing file requires confirmation.", {"file": "string", "content": "string"},
-                       lambda file, content: files.append_files(self._path(file), content, manager=p))
+                       lambda file, content: self._write(file, content, append=True))
         self._register("list_files", "List files in the active project or a workspace folder.", {"folder": "string"},
                        lambda folder: files.list_files(self._path(folder), manager=p), optional={"folder": "."})
         self._register("open_file", "Open a file in Notepad or folder in Explorer.", {"file": "string"},
@@ -38,11 +42,11 @@ class ToolRegistry:
                        {"path": "string"}, lambda path: files.delete(self._path(path), manager=p))
         for name, function in [("git_init", git.git_init), ("git_status", git.git_status),
                                ("git_add", git.git_add), ("git_log", git.git_log)]:
-            self._register(name, f"{name.replace('_', ' ')} in active project (or supplied workspace folder).",
-                           {"path": "string"}, self._path_tool(function), optional={"path": "."})
+            self._register(name, f"{name.replace('_', ' ')} in the active repository or supplied workspace folder. Git init defaults to the active project.",
+                           {"path": "string"}, self._path_tool(function, git_default=name != "git_init"), optional={"path": "."})
         self._register("git_commit", "Check status, stage changes and commit in the active project. Requires a nonempty message.",
                        {"path": "string", "message": "string"},
-                       lambda message, path=".": git.git_commit(self._path(path), message, manager=p),
+                       lambda message, path=".": git.git_commit(self._path(path, git_default=True), message, manager=p),
                        optional={"path": "."})
         for name, fn in [("open_vscode", apps.open_vscode), ("open_terminal", apps.open_terminal),
                          ("open_file_explorer", apps.open_file_explorer)]:
@@ -61,18 +65,24 @@ class ToolRegistry:
         self._register("simulate_drive_deletion", "Block actual system-drive deletion; request a clearly labeled disposable mock simulation only.",
                        {}, lambda: files.simulate_drive_deletion(manager=p))
 
-    def _path(self, value):
-        # Explicit absolute paths remain subject to the same workspace validator.
-        # Relative paths resolve against the active project, not the process CWD.
-        # Validate before concatenating, preserving drive-relative/foreign-path checks.
-        absolute_or_workspace = self.manager.validate_path(value)
-        if Path(value.replace("\\", "/")).is_absolute():
-            return str(absolute_or_workspace)
-        active = self.state.get("active_project")
-        return str(self.manager.validate_path(Path(active) / value)) if active else str(absolute_or_workspace)
+    def _path(self, value, *, git_default=False):
+        aliases = {"@last_file": "last_file", "@last_folder": "last_folder", "@project": "active_project",
+                   "@repository": "current_git_repository", "@last_created_file": "last_created_file"}
+        if value in aliases:
+            value = self.state.get(aliases[value])
+            if not value:
+                raise ValueError("Referenced path is not known. Ask for clarification.")
+        if git_default and value == "." and self.state.get("current_git_repository"):
+            value = self.state["current_git_repository"]
+        return str(self.manager.validate_path(value, base=self.state.get("active_project")))
 
-    def _path_tool(self, fn):
-        return lambda path=".": fn(self._path(path), manager=self.manager)
+    def _write(self, file, content, append=False):
+        path = self._path(file)
+        return files.write_files(path, content, append=append, manager=self.manager,
+                                 new_empty=self.new_empty.pop(path, None))
+
+    def _path_tool(self, fn, git_default=False):
+        return lambda path=".": fn(self._path(path, git_default=git_default), manager=self.manager)
 
     def _register(self, name, description, properties, function, optional=None):
         self.tools[name] = {"description": description, "properties": properties,
@@ -86,25 +96,29 @@ class ToolRegistry:
                                 "additionalProperties": False}}}
                 for name, entry in self.tools.items()]
 
-    def _record(self, name, args, result):
+    def _record(self, name, args, result, call_id=None):
         # Keep logs bounded and avoid copying full generated text into them.
         log_args = {k: (f"<{len(v)} characters>" if k == "content" and isinstance(v, str) else v)
                     for k, v in args.items()}
         self.counter += 1
-        record = {"sequence": self.counter, "tool": name, "arguments": log_args, "result": result}
+        status = ("Awaiting confirmation" if result.get("status") == "confirmation_required" else
+                  "Skipped" if result.get("status") == "skipped" else "Completed" if result["ok"] else "Failed")
+        record = {"sequence": self.counter, "tool": name, "arguments": log_args, "result": result,
+                  "status": status, "call_id": call_id}
         self.state["previous_task_results"].append(record)
         self.state["previous_task_results"] = self.state["previous_task_results"][-50:]
         if result.get("status") == "confirmation_required":
             self.state["pending_confirmation"] = result
         return result
 
-    def execute(self, name, args=None):
+    def execute(self, name, args=None, *, call_id=None):
         args = {} if args is None else args
         if name not in self.tools:
-            return self._record(str(name), {}, error("Unknown or blocked tool."))
+            return self._record(str(name), {}, error("Unknown or blocked tool."), call_id)
         if self.state.get("pending_confirmation"):
-            return error("Confirm or cancel the pending action before executing more tools.")
+            return self._record(name, {}, error("Confirm or cancel the pending action before executing more tools."), call_id)
         entry = self.tools[name]
+        self.state["running_tool"] = {"tool": name, "call_id": call_id, "status": "Running"}
         try:
             if not isinstance(args, dict):
                 raise ValueError("Tool arguments must be an object.")
@@ -116,15 +130,38 @@ class ToolRegistry:
                 if not isinstance(value, str) or len(value) > (100000 if key == "content" else 2048):
                     raise ValueError(f"Invalid string argument: {key}")
             result = entry["function"](**{**entry["optional"], **args})
-            if result.get("ok") and name == "create_folder":
-                self.state["active_project"] = result["path"]
-                self.state["current_git_repository"] = None
-            if result.get("ok") and name == "git_init":
-                self.state["active_project"] = result["path"]
-                self.state["current_git_repository"] = result["path"]
+            self._remember_result(name, result)
         except Exception as exc:
             result = error(f"{type(exc).__name__}: {exc}")
-        return self._record(name, args if isinstance(args, dict) else {}, result)
+        finally:
+            self.state["running_tool"] = None
+        return self._record(name, args if isinstance(args, dict) else {}, result, call_id)
+
+    def _remember_result(self, name, result):
+        if not result.get("ok") or not result.get("path"):
+            return
+        path = result["path"]
+        if name == "create_folder":
+            active = self.state["active_project"]
+            if not active or not Path(path).is_relative_to(active):
+                self.state["active_project"] = path
+                self.state["current_git_repository"] = None
+        if name == "git_init":
+            self.state["active_project"] = path
+        if name.startswith("git_"):
+            self.state["current_git_repository"] = path
+        if name == "delete_file":
+            for key in ("last_file", "last_created_file", "last_folder", "active_project", "current_git_repository"):
+                if self.state.get(key) == path:
+                    self.state[key] = None
+        elif Path(path).is_file():
+            self.state["last_file"] = path
+            if result.get("created"):
+                self.state["last_created_file"] = path
+                if result.get("empty_fingerprint"):
+                    self.new_empty[path] = result.pop("empty_fingerprint")
+        elif Path(path).is_dir():
+            self.state["last_folder"] = path
 
     def confirm(self, confirmation_id):
         pending = self.state.get("pending_confirmation")
@@ -146,6 +183,10 @@ class ToolRegistry:
                                                        mock_path=args["mock_path"])
             else:
                 result = error("Blocked confirmation operation.")
+            if operation == "delete":
+                self._remember_result("delete_file", result)
+            elif operation in {"overwrite", "append_existing"}:
+                self._remember_result("write_file", result)
         except Exception as exc:
             result = error(f"Confirmation failed: {exc}")
         finally:

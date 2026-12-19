@@ -36,19 +36,27 @@ def create_folders(folder, *, manager=None):
     return ok("Folder already exists." if existed else "Folder created successfully.", path=str(path))
 
 
-def create_files(file, *, manager=None):
+def create_files(file, content="", *, manager=None):
     p = _manager(manager)
     path = p.authorize(file, "create", allow_root=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     p.validate_path(path)
+    if len(content) > 100_000:
+        return error("Content exceeds 100,000 characters.")
     try:
-        with path.open("x", encoding="utf-8"):
-            pass
+        with path.open("x", encoding="utf-8", newline="") as handle:
+            handle.write(content)
     except FileExistsError:
         if not path.is_file():
             return error("Path is not a file.")
-        return ok("File already exists; no changes made.", path=str(path))
-    return ok("File created successfully.", path=str(path))
+        if content:
+            return error("File exists. Use write_file to request a confirmed overwrite.", path=str(path))
+        return ok("File already exists; no changes made.", path=str(path), created=False)
+    p.validate_path(path)
+    if path.read_bytes() != content.encode("utf-8"):
+        return error("File creation could not be verified.", path=str(path))
+    return ok("File created successfully.", path=str(path), created=True,
+              characters=len(content), empty_fingerprint=_fingerprint(path) if not content else None)
 
 
 def read_files(file, *, manager=None):
@@ -60,32 +68,52 @@ def read_files(file, *, manager=None):
     return ok("File read.", path=str(path), content=content[:20000], truncated=len(content) > 20000)
 
 
-def write_files(file, content, *, append=False, manager=None, confirmation_id=None):
+def write_files(file, content, *, append=False, manager=None, confirmation_id=None, new_empty=None):
     p = _manager(manager)
     path = p.authorize(file, "append" if append else "write", allow_root=False)
     if len(content) > 100_000:
         return error("Content exceeds 100,000 characters.")
-    if path.exists():
+    existed = path.exists()
+    if existed:
         if not path.is_file():
             return error("Path is not a file.")
-        operation = "append_existing" if append else "overwrite"
-        args = {"file": str(path), "content": content, "fingerprint": _fingerprint(path)}
-        pending = p.require_confirmation(operation, args, f"Confirm {'appending to' if append else 'overwriting'} existing file: {path}", confirmation_id)
-        if pending:
-            # Never expose file content or approval payload in the public warning/log.
-            pending["arguments"] = {"file": str(path), "characters": len(content)}
-            return pending
+        fingerprint = _fingerprint(path)
+        initial_write = not confirmation_id and new_empty == fingerprint and fingerprint[2] == 0
+        if not initial_write:
+            operation = "append_existing" if append else "overwrite"
+            args = {"file": str(path), "content": content, "fingerprint": fingerprint}
+            pending = p.require_confirmation(operation, args, f"Confirm {'appending to' if append else 'overwriting'} existing file: {path}", confirmation_id)
+            if pending:
+                pending["arguments"] = {"file": str(path), "characters": len(content)}
+                return pending
         p.validate_path(path)
-        with path.open("a" if append else "w", encoding="utf-8") as handle:
-            handle.write(content)
+        # Check the opened file before truncation, including the same-task empty case.
+        with path.open("r+b") as handle:
+            import os
+            info = os.fstat(handle.fileno())
+            if [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] != fingerprint:
+                return error("File changed before writing.")
+            if append:
+                offset = handle.seek(0, 2)
+            else:
+                offset = 0
+                handle.truncate(0)
+            handle.write(content.encode("utf-8"))
+            handle.flush()
+            handle.seek(offset)
+            if handle.read() != content.encode("utf-8"):
+                return error("File contents could not be verified.")
     else:
         if confirmation_id:
             return error("File changed or disappeared since confirmation.")
         path.parent.mkdir(parents=True, exist_ok=True)
         p.validate_path(path)
-        with path.open("x", encoding="utf-8") as handle:
+        with path.open("x", encoding="utf-8", newline="") as handle:
             handle.write(content)
-    return ok("Content appended." if append else "File written.", path=str(path), characters=len(content))
+        if path.read_bytes() != content.encode("utf-8"):
+            return error("File contents could not be verified.")
+    p.validate_path(path)
+    return ok("Content appended." if append else "File written.", path=str(path), characters=len(content), created=not existed)
 
 
 def append_files(file, content, *, manager=None, confirmation_id=None):

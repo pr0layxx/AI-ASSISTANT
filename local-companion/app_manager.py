@@ -40,7 +40,7 @@ def open_vscode(path=".", *, manager=None):
                                Path(base) / "Microsoft VS Code" / "Code.exe"])
     for candidate in candidates:
         if candidate and Path(candidate).is_file():
-            return _launch(candidate, ["--new-window", str(target)], label="VS Code")
+            return {**_launch(candidate, ["--new-window", str(target)], label="VS Code"), "path": str(target)}
     return error("VS Code was not found. Install VS Code or add Code.exe to PATH.")
 
 
@@ -54,9 +54,9 @@ def open_terminal(path=".", *, manager=None):
     if terminal and ";" not in str(target):
         result = _launch(terminal, ["-d", str(target)], label="Windows Terminal", cwd=target)
         if result["ok"]:
-            return result
+            return {**result, "path": str(target)}
     # /D disables cmd AutoRun commands; no user text is parsed as shell commands.
-    return _launch(_windows_exe("cmd.exe"), ["/D"], label="Command Prompt", cwd=target, new_console=True)
+    return {**_launch(_windows_exe("cmd.exe"), ["/D"], label="Command Prompt", cwd=target, new_console=True), "path": str(target)}
 
 
 def open_task_manager():
@@ -70,7 +70,8 @@ def open_notepad(file=None, *, manager=None):
         if not target.is_file():
             return error("File does not exist.")
         args = [str(target)]
-    return _launch(_windows_exe("notepad.exe"), args, label="Notepad")
+    result = _launch(_windows_exe("notepad.exe"), args, label="Notepad")
+    return {**result, "path": str(target)} if file else result
 
 
 def open_file_explorer(path=".", *, manager=None):
@@ -78,7 +79,7 @@ def open_file_explorer(path=".", *, manager=None):
     if not target.is_dir():
         return error("Folder does not exist.")
     explorer = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "explorer.exe"
-    return _launch(explorer, [str(target)], label="File Explorer")
+    return {**_launch(explorer, [str(target)], label="File Explorer"), "path": str(target)}
 
 
 def open_calculator():
