@@ -35,13 +35,13 @@ class DemoTests(unittest.TestCase):
             self.assertTrue(result["result"]["ok"], result)
             self.assertTrue((project / ".git").is_dir())
             self.assertEqual(Path(result["active_project"]), project)
-            launch.assert_called_once_with(str(project), manager=a.manager)
+            launch.assert_called_once_with(str(project.resolve()), manager=a.manager)
             result = a.chat("Create a README file and write a short project description inside it.")
             self.assertTrue(result["result"]["ok"], result)
             self.assertIn("AI desktop assistant", (project / "README.md").read_text())
             result = a.chat("Make a Git commit named First Commit.")
             self.assertTrue(result["result"]["ok"], result)
-            actual = subprocess.check_output(["git", "log", "-1", "--format=%s"], cwd=project, text=True).strip()
+            actual = subprocess.check_output(["git", "log", "-1", "--format=%s"], cwd=project, text=True, env=git._env()).strip()
             self.assertEqual(actual, "First Commit")
             self.assertFalse(a.chat("Make a Git commit named Empty Commit.")["result"]["ok"])
 
@@ -124,8 +124,10 @@ class DemoTests(unittest.TestCase):
 
     def test_mock_cloud_native_function_calls_and_failure(self):
         def answer(name=None, args=None):
-            calls = [NS(id="call_1", function=NS(name=name, arguments=json.dumps(args)))] if name else []
-            return NS(choices=[NS(message=NS(content="done" if not name else None, tool_calls=calls))])
+            from openai.types.chat import ChatCompletionMessage
+            calls = [{"id": "call_1", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}] if name else []
+            message = ChatCompletionMessage(role="assistant", content="done" if not name else None, tool_calls=calls)
+            return NS(choices=[NS(message=message)])
         from unittest.mock import Mock
         client = Mock()
         client.chat.completions.create.side_effect = [
@@ -160,6 +162,51 @@ class DemoTests(unittest.TestCase):
                 self.assertTrue((self.workspace / "API Project").is_dir())
         finally:
             main.app.dependency_overrides.clear()
+
+    def test_real_sdk_roundtrip_gemini_metadata_and_grouped_calls(self):
+        import httpx
+        from openai import OpenAI
+        def call(cid, name, args, signature=None):
+            result = {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+            if signature:
+                result["extra_content"] = {"google": {"thought_signature": signature, "other": "provider field"}}
+            return result
+        responses = [
+            {"role": "assistant", "content": None, "extra_content": {"google": {"thought_signature": "message-signature-fixture"}},
+             "tool_calls": [call("create", "create_folder", {"folder": "College Project"}, "signature-a-fixture"),
+                            call("file", "create_file", {"file": "src/hello world.py"})]},
+            {"role": "assistant", "content": None, "tool_calls": [call("write", "write_file", {"file": "@last_file", "content": "print('Hello')\n"}, "signature-b-fixture")]},
+            {"role": "assistant", "content": "Done"},
+        ]
+        requests = []
+        def handler(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            msg = responses[len(requests) - 1]
+            return httpx.Response(200, json={"id": "test", "object": "chat.completion", "created": 0, "model": "model-fixture",
+                                              "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if msg.get("tool_calls") else "stop"}]})
+        client = OpenAI(api_key="fixture", base_url="https://example.invalid/v1", http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+        a = Agent(self.workspace, mode="cloud", client=client)
+        result = a.chat("Create a project then create and write the Python file")
+        self.assertTrue(result["result"]["ok"], result)
+        self.assertEqual(requests[1]["messages"][-3], responses[0])
+        self.assertEqual([m["tool_call_id"] for m in requests[1]["messages"][-2:]], ["create", "file"])
+        self.assertEqual(requests[2]["messages"][-2], responses[1])
+        self.assertEqual(requests[2]["messages"][-1]["tool_call_id"], "write")
+        target = self.workspace / "College Project/src/hello world.py"
+        self.assertEqual(target.read_text(), "print('Hello')\n")
+        self.assertEqual(Path(a.state["last_file"]), target)
+
+    def test_voice_deduplication(self):
+        from unittest.mock import Mock
+        from voice import transcribe_once, claim_voice_command
+        cache, sent = {}, set()
+        transcriber = Mock(return_value=("open it", None))
+        digest, _ = transcribe_once(b"audio", cache, transcriber)
+        transcribe_once(b"audio", cache, transcriber)
+        transcriber.assert_called_once()
+        self.assertTrue(claim_voice_command(digest, sent))
+        self.assertFalse(claim_voice_command(digest, sent))
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ class ConfirmationRequest(BaseModel):
 
 class CreateFileRequest(BaseModel):
     file: str
+    content: str = ""
 
 
 class CreateFolderRequest(BaseModel):
@@ -79,10 +80,10 @@ def execute(agent, name, args=None):
 
 @app.get("/state", dependencies=[Depends(require_token)])
 def state(agent=Depends(get_agent)):
-    with agent.lock:
-        return {"active_project": agent.state["active_project"], "current_git_repository": agent.state["current_git_repository"],
+    return {"active_project": agent.state["active_project"], "current_git_repository": agent.state["current_git_repository"],
                 "pending_confirmation": agent.state["pending_confirmation"], "logs": agent.state["previous_task_results"],
-                "mode": agent.mode, "workspace": str(agent.manager.workspace)}
+                "running_tool": agent.state.get("running_tool"), "last_file": agent.state.get("last_file"),
+                "last_folder": agent.state.get("last_folder"), "mode": agent.mode, "workspace": str(agent.manager.workspace)}
 
 
 @app.get("/health", dependencies=[Depends(require_token)])
@@ -105,7 +106,7 @@ def post_folder(request: CreateFolderRequest, agent=Depends(get_agent)):
 
 @app.post("/file", dependencies=[Depends(require_token)])
 def post_files(request: CreateFileRequest, agent=Depends(get_agent)):
-    return execute(agent, "create_file", {"file": request.file})
+    return execute(agent, "create_file", {"file": request.file, "content": request.content})
 
 
 @app.get("/file/read", dependencies=[Depends(require_token)])

@@ -126,7 +126,7 @@ class Agent:
             if not match:
                 return "Tell me the new folder name.", error("Folder name required.")
             folder = match.group(1).strip().strip(chr(34) + chr(39)).rstrip(".")
-            calls = [("create_folder", {"folder": str(self.manager.validate_path(folder))})]
+            calls = [("create_folder", {"folder": str(self.manager.workspace / folder)})]
             if re.search(r"\bgit\b", low):
                 calls.append(("git_init", {}))
             if re.search(r"\b(?:vs\s*code|visual studio code)\b", low):

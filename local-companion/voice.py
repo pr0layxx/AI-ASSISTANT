@@ -1,7 +1,27 @@
 """Optional local push-to-talk CLI and reusable speech functions."""
 import threading
+import hashlib
 
 _audio_lock = threading.Lock()
+
+
+def recording_digest(audio_bytes):
+    return hashlib.sha256(audio_bytes).hexdigest()
+
+
+def transcribe_once(audio_bytes, recordings, transcriber=None):
+    """Cache success and failure for a recording across Streamlit reruns."""
+    digest = recording_digest(audio_bytes)
+    if digest not in recordings:
+        recordings[digest] = (transcriber or transcribe_wav)(audio_bytes)
+    return digest, recordings[digest]
+
+
+def claim_voice_command(digest, sent):
+    if not digest or digest in sent:
+        return False
+    sent.add(digest)
+    return True
 
 
 def listen():
